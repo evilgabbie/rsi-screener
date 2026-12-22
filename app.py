@@ -10,7 +10,9 @@ Calculator: RSI & Std Dev / Z-Score Excel builder (Yahoo Finance + Twelve Data)
 Pattern Guide: Pattern reference with descriptions
 """
 
+import csv
 import io
+import re
 import time
 from datetime import datetime, timedelta
 
@@ -371,7 +373,7 @@ def _read_symbol_directory(url: str, symbol_field: str, etf_field: str) -> list[
     if not content or "Symbol" not in content[:500]:
         raise ValueError(f"Unexpected symbol-directory response from {url}")
 
-    rows = csv.DictReader(_io.StringIO(content), delimiter="|")
+    rows = csv.DictReader(io.StringIO(content), delimiter="|")
     symbols = []
     for row in rows:
         raw_symbol = (row.get(symbol_field) or "").strip()
