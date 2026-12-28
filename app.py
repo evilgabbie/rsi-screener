@@ -358,20 +358,42 @@ PATTERN_DESCRIPTIONS = {
 
 _REQ_HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/plain,*/*",
+    "Accept": "text/plain,application/json,*/*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://www.nasdaq.com/",
+    "Origin": "https://www.nasdaq.com",
+    "Cache-Control": "no-cache",
 }
+
+
+def _clean_universe_symbol(value: str) -> str:
+    """Normalize a listed symbol to Yahoo Finance's common symbol format."""
+    symbol = str(value or "").strip().upper().replace(".", "-")
+    if not symbol or len(symbol) > 15:
+        return ""
+    if not re.fullmatch(r"[A-Z0-9-]+", symbol):
+        return ""
+    return symbol
 
 
 def _read_symbol_directory(url: str, symbol_field: str, etf_field: str) -> list[str]:
     """Read one Nasdaq Trader pipe-delimited symbol directory."""
     response = requests.get(url, headers=_REQ_HEADERS, timeout=30)
     response.raise_for_status()
-    content = response.text
-    if not content or "Symbol" not in content[:500]:
-        raise ValueError(f"Unexpected symbol-directory response from {url}")
+    content = response.text.lstrip("\ufeff")
+    lines = content.splitlines()
+    first_line = lines[0] if lines else ""
+    if "Symbol" not in first_line or "|" not in first_line:
+        preview = re.sub(r"\s+", " ", content[:180]).strip()
+        raise ValueError(
+            f"Unexpected response (HTTP {response.status_code}, "
+            f"content-type {response.headers.get('Content-Type', 'unknown')}); "
+            f"response begins: {preview!r}"
+        )
 
     rows = csv.DictReader(io.StringIO(content), delimiter="|")
     symbols = []
@@ -379,26 +401,62 @@ def _read_symbol_directory(url: str, symbol_field: str, etf_field: str) -> list[
         raw_symbol = (row.get(symbol_field) or "").strip()
         test_issue = (row.get("Test Issue") or "").strip().upper()
         etf_flag = (row.get(etf_field) or "").strip().upper()
-
         if not raw_symbol or raw_symbol.upper() in {"FILE CREATION TIME", "SYMBOL"}:
             continue
         if test_issue == "Y" or etf_flag == "Y":
             continue
-        # Yahoo Finance uses hyphens for share-class tickers (e.g. BRK.B -> BRK-B).
-        symbol = raw_symbol.replace(".", "-").upper()
-        if len(symbol) > 12 or not re.fullmatch(r"[A-Z0-9-]+", symbol):
-            continue
-        symbols.append(symbol)
+        symbol = _clean_universe_symbol(raw_symbol)
+        if symbol:
+            symbols.append(symbol)
+    if not symbols:
+        raise ValueError("The directory response contained no usable symbols.")
     return symbols
+
+
+def _fetch_nasdaq_api_universe() -> list[str]:
+    """Fallback to the public Nasdaq.com screener endpoint if Trader files are blocked."""
+    base_url = "https://api.nasdaq.com/api/screener/stocks"
+    symbols: list[str] = []
+    errors: list[str] = []
+    for exchange in ("nasdaq", "nyse", "amex"):
+        params = {
+            "tableonly": "true",
+            "limit": "5000",
+            "offset": "0",
+            "download": "true",
+            "exchange": exchange,
+        }
+        try:
+            response = requests.get(
+                base_url, params=params, headers=_REQ_HEADERS, timeout=35
+            )
+            response.raise_for_status()
+            payload = response.json()
+            rows = (payload.get("data") or {}).get("rows") or []
+            if not rows:
+                raise ValueError("JSON response contained no rows")
+            exchange_symbols = []
+            for row in rows:
+                symbol = _clean_universe_symbol(row.get("symbol", ""))
+                if symbol:
+                    exchange_symbols.append(symbol)
+            if not exchange_symbols:
+                raise ValueError("No valid symbols in returned rows")
+            symbols.extend(exchange_symbols)
+        except Exception as exc:
+            errors.append(f"{exchange}: {type(exc).__name__}: {exc}")
+    unique = list(dict.fromkeys(symbols))
+    if unique:
+        return unique
+    raise RuntimeError("Nasdaq.com API fallback also failed: " + "; ".join(errors))
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
 def fetch_us_universe(min_price: float = 0.0) -> list[str]:
     """
-    Build the US stock universe from Nasdaq Trader's official symbol files.
-    Price filtering is deliberately performed later using Yahoo Finance OHLCV,
-    because the symbol directories do not provide reliable current prices.
-    Cached for six hours.
+    Build the US stock universe. Try Nasdaq Trader's official symbol files first,
+    then fall back to Nasdaq.com's public stock-screener API. Price filtering is
+    performed later using Yahoo Finance OHLCV data. Cached for six hours.
     """
     directories = (
         (
@@ -417,31 +475,30 @@ def fetch_us_universe(min_price: float = 0.0) -> list[str]:
     errors: list[str] = []
     for url, symbol_field, etf_field in directories:
         try:
-            all_symbols.extend(
-                _read_symbol_directory(url, symbol_field, etf_field)
+            all_symbols.extend(_read_symbol_directory(url, symbol_field, etf_field))
+        except Exception as exc:
+            errors.append(f"{url.rsplit('/', 1)[-1]}: {type(exc).__name__}: {exc}")
+
+    if not all_symbols:
+        try:
+            all_symbols = _fetch_nasdaq_api_universe()
+            st.warning(
+                "Nasdaq Trader's symbol files were unavailable from the app host. "
+                "The screener has switched to Nasdaq.com's stock-list API instead."
             )
         except Exception as exc:
-            errors.append(f"{url.rsplit('/', 1)[-1]}: {exc}")
+            detail = "; ".join(errors + [str(exc)])
+            raise RuntimeError(
+                "Unable to retrieve the US ticker universe from either Nasdaq Trader "
+                "or Nasdaq.com. Details: " + detail
+            ) from exc
 
-    # Do not silently return an empty/partial universe when both sources fail.
-    if not all_symbols:
-        detail = "; ".join(errors) if errors else "No symbols were returned."
-        raise RuntimeError(
-            "Unable to retrieve the US ticker universe from Nasdaq Trader. "
-            f"Details: {detail}"
-        )
-
-    # De-duplicate while preserving directory order.
     unique_symbols = list(dict.fromkeys(all_symbols))
-    if errors:
-        st.warning(
-            "One Nasdaq Trader symbol directory could not be loaded; "
-            f"continuing with the available exchange list. {'; '.join(errors)}"
-        )
+    if not unique_symbols:
+        raise RuntimeError("The ticker sources returned zero usable symbols.")
     return unique_symbols
 
 
-# ══════════════════════════════════════════════════════════════════
 #  SCREENER 1 — RSI(9)
 # ══════════════════════════════════════════════════════════════════
 
