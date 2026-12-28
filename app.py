@@ -402,12 +402,12 @@ def fetch_us_universe(min_price: float = 0.0) -> list[str]:
     """
     directories = (
         (
-            "https://www.nasdaqtrader.com/dynamic/symdir/nasdaqlisted.txt",
+            "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt",
             "Symbol",
             "ETF",
         ),
         (
-            "https://www.nasdaqtrader.com/dynamic/symdir/otherlisted.txt",
+            "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt",
             "ACT Symbol",
             "ETF",
         ),
