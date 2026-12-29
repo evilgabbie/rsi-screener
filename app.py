@@ -12,8 +12,10 @@ Pattern Guide: Pattern reference with descriptions
 
 import csv
 import io
+import json
 import re
 import time
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
 
@@ -362,11 +364,15 @@ _REQ_HEADERS = {
     "Accept": "text/plain,application/json,*/*",
     "Accept-Language": "en-US,en;q=0.9",
 }
+_UNIVERSE_CACHE = Path(__file__).resolve().parent / ".ticker_universe_cache.json"
+_UNIVERSE_BACKUP = Path(__file__).resolve().parent / ".ticker_universe_cache.backup.json"
+_UNIVERSE_MAX_AGE = 24 * 60 * 60
+_GITHUB_RAW = "https://raw.githubusercontent.com/rreichel3/US-Stock-Symbols/main"
 
 
 def _clean_universe_symbol(value: str) -> str:
     """Normalize a listed symbol to Yahoo Finance's common symbol format."""
-    symbol = str(value or "").strip().upper().replace(".", "-")
+    symbol = str(value or "").strip().upper().replace(".", "-").replace("^", "-").replace("/", "-")
     if not symbol or len(symbol) > 15:
         return ""
     if not re.fullmatch(r"[A-Z0-9-]+", symbol):
@@ -374,131 +380,107 @@ def _clean_universe_symbol(value: str) -> str:
     return symbol
 
 
-def _fetch_github_universe() -> list[str]:
-    """Fetch a consolidated US exchange ticker list from a public GitHub mirror.
-
-    Nasdaq Trader is blocked by Incapsula in some cloud environments and the
-    Nasdaq.com screener API can time out. This independently hosted list is
-    maintained by the rreichel3/US-Stock-Symbols project and refreshed nightly.
-    """
-    url = (
-        "https://raw.githubusercontent.com/"
-        "rreichel3/US-Stock-Symbols/main/all/all_tickers.txt"
-    )
-    response = requests.get(url, headers=_REQ_HEADERS, timeout=(4, 12))
-    response.raise_for_status()
-    content = response.text.lstrip("\ufeff")
-    if "<html" in content[:500].lower() or len(content.splitlines()) < 3000:
-        raise ValueError(
-            f"Unexpected ticker-list response (HTTP {response.status_code}, "
-            f"content-type {response.headers.get('Content-Type', 'unknown')})."
-        )
-
-    symbols = []
-    for line in content.splitlines():
-        symbol = _clean_universe_symbol(line)
-        if symbol:
-            symbols.append(symbol)
-    unique = list(dict.fromkeys(symbols))
-    if len(unique) < 3000:
-        raise ValueError(f"Ticker list was incomplete: only {len(unique)} symbols.")
-    return unique
-
-
-def _read_symbol_directory(url: str, symbol_field: str, etf_field: str) -> list[str]:
-    """Read one Nasdaq Trader pipe-delimited directory as a secondary fallback."""
-    response = requests.get(url, headers=_REQ_HEADERS, timeout=(4, 8))
-    response.raise_for_status()
-    content = response.text.lstrip("\ufeff")
-    lines = content.splitlines()
-    first_line = lines[0] if lines else ""
-    if "Symbol" not in first_line or "|" not in first_line:
-        raise ValueError(
-            f"Unexpected response (HTTP {response.status_code}, "
-            f"content-type {response.headers.get('Content-Type', 'unknown')})."
-        )
-    rows = csv.DictReader(io.StringIO(content), delimiter="|")
-    symbols = []
-    for row in rows:
-        raw_symbol = (row.get(symbol_field) or "").strip()
-        test_issue = (row.get("Test Issue") or "").strip().upper()
-        etf_flag = (row.get(etf_field) or "").strip().upper()
-        if not raw_symbol or test_issue == "Y" or etf_flag == "Y":
-            continue
-        symbol = _clean_universe_symbol(raw_symbol)
-        if symbol:
-            symbols.append(symbol)
-    if not symbols:
-        raise ValueError("Directory response contained no usable symbols.")
-    return symbols
-
-
-def _fetch_nasdaq_api_exchange(exchange: str) -> list[str]:
-    """Last-resort Nasdaq.com exchange query."""
-    response = requests.get(
-        "https://api.nasdaq.com/api/screener/stocks",
-        params={
-            "tableonly": "true", "limit": "5000", "offset": "0",
-            "download": "true", "exchange": exchange,
-        },
-        headers={**_REQ_HEADERS, "Accept": "application/json, text/plain, */*",
-                 "Origin": "https://www.nasdaq.com", "Referer": "https://www.nasdaq.com/"},
-        timeout=(4, 8),
-    )
-    response.raise_for_status()
-    payload = response.json()
-    rows = (payload.get("data") or {}).get("rows") or []
-    symbols = [
-        symbol for row in rows
-        if (symbol := _clean_universe_symbol(row.get("symbol", "")))
-    ]
-    if not symbols:
-        raise ValueError("JSON response contained no usable ticker rows")
-    return symbols
-
-
-@st.cache_data(ttl=21600, show_spinner=False)
-def fetch_us_universe(min_price: float = 0.0) -> list[str]:
-    """Get a US ticker universe; price filtering occurs later using Yahoo OHLCV."""
-    errors: list[str] = []
-
-    # Primary source: an independently hosted, nightly refreshed consolidated list.
+def _read_universe_cache(path: Path = _UNIVERSE_CACHE):
     try:
-        symbols = _fetch_github_universe()
-        if symbols:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        symbols = data.get("symbols", [])
+        if not isinstance(symbols, list) or len(symbols) < 3000:
+            return None
+        clean = list(dict.fromkeys(x for x in (_clean_universe_symbol(v) for v in symbols) if x))
+        if len(clean) < 3000:
+            return None
+        return {"symbols": clean, "updated_at": float(data.get("updated_at", 0)),
+                "source": str(data.get("source", "unknown"))}
+    except Exception:
+        return None
+
+
+def _write_universe_cache(symbols: list[str], source: str) -> None:
+    payload = {"symbols": symbols, "updated_at": time.time(), "source": source}
+    tmp = _UNIVERSE_CACHE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    if _UNIVERSE_CACHE.exists():
+        try:
+            _UNIVERSE_CACHE.replace(_UNIVERSE_BACKUP)
+        except Exception:
+            pass
+    tmp.replace(_UNIVERSE_CACHE)
+
+
+def _fetch_exchange_file(exchange: str) -> list[str]:
+    """Fetch one exchange-specific list. These files contain securities, including ETFs."""
+    filename = f"{exchange}/{exchange}_tickers.json"
+    url = f"{_GITHUB_RAW}/{filename}"
+    response = requests.get(url, headers=_REQ_HEADERS, timeout=(5, 18))
+    response.raise_for_status()
+    content = response.text.lstrip("\ufeff")
+    if "<html" in content[:500].lower():
+        raise ValueError(f"HTML response instead of ticker JSON from {exchange}.")
+    raw_symbols = response.json()
+    if not isinstance(raw_symbols, list):
+        raise ValueError(f"Unexpected JSON structure from {exchange}.")
+    symbols = [symbol for symbol in (_clean_universe_symbol(v) for v in raw_symbols) if symbol]
+    # Guard against an incomplete or error-page response.
+    minimums = {"nasdaq": 2500, "nyse": 1500, "amex": 100}
+    if len(symbols) < minimums[exchange]:
+        raise ValueError(f"{exchange.upper()} list looks incomplete ({len(symbols)} symbols).")
+    return symbols
+
+
+def get_universe_cache_status() -> dict:
+    data = _read_universe_cache()
+    if data is None:
+        data = _read_universe_cache(_UNIVERSE_BACKUP)
+    if data is None:
+        return {"count": 0, "updated_at": 0, "source": "No local cache"}
+    return {"count": len(data["symbols"]), "updated_at": data["updated_at"],
+            "source": data["source"]}
+
+
+def fetch_us_universe(min_price: float = 0.0, force_refresh: bool = False) -> list[str]:
+    """Daily-refresh NASDAQ/NYSE/AMEX universe; ETFs included, OTC excluded.
+
+    A last-known-good local cache is used whenever refresh is unavailable.
+    Price filtering remains in the Yahoo Finance screening stage.
+    """
+    del min_price  # Kept for compatibility with existing screen call sites.
+    cached = _read_universe_cache()
+    if cached is None:
+        cached = _read_universe_cache(_UNIVERSE_BACKUP)
+    if cached and not force_refresh and (time.time() - cached["updated_at"] < _UNIVERSE_MAX_AGE):
+        return cached["symbols"]
+
+    errors = []
+    exchange_symbols = {}
+    # Fetch the three independent exchange lists concurrently.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = {pool.submit(_fetch_exchange_file, ex): ex for ex in ("nasdaq", "nyse", "amex")}
+        for future, exchange in [(f, futures[f]) for f in futures]:
+            try:
+                exchange_symbols[exchange] = future.result(timeout=24)
+            except Exception as exc:
+                errors.append(f"{exchange.upper()}: {type(exc).__name__}: {exc}")
+
+    # Require all three exchanges. Never silently label a partial universe complete.
+    if len(exchange_symbols) == 3:
+        combined = []
+        for exchange in ("nasdaq", "nyse", "amex"):
+            combined.extend(exchange_symbols[exchange])
+        symbols = list(dict.fromkeys(combined))
+        if len(symbols) >= 4000:
+            _write_universe_cache(symbols, "GitHub exchange-specific lists (nightly refresh)")
             return symbols
-    except Exception as exc:
-        errors.append(f"GitHub ticker mirror: {type(exc).__name__}: {exc}")
+        errors.append(f"Combined universe unexpectedly small ({len(symbols)} symbols)")
 
-    # Secondary source: official Nasdaq Trader files. Some cloud IPs receive
-    # Incapsula HTML instead of the requested text files, so this is not primary.
-    directories = (
-        ("https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt", "Symbol", "ETF"),
-        ("https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt", "ACT Symbol", "ETF"),
-    )
-    directory_symbols: list[str] = []
-    for url, symbol_field, etf_field in directories:
-        try:
-            directory_symbols.extend(
-                _read_symbol_directory(url, symbol_field, etf_field)
-            )
-        except Exception as exc:
-            errors.append(f"{url.rsplit('/', 1)[-1]}: {type(exc).__name__}: {exc}")
-    if directory_symbols:
-        return list(dict.fromkeys(directory_symbols))
-
-    # Last resort: Nasdaq.com API, with short per-exchange timeouts.
-    api_symbols: list[str] = []
-    for exchange in ("nasdaq", "nyse", "amex"):
-        try:
-            api_symbols.extend(_fetch_nasdaq_api_exchange(exchange))
-        except Exception as exc:
-            errors.append(f"Nasdaq API {exchange}: {type(exc).__name__}: {exc}")
-    if api_symbols:
-        return list(dict.fromkeys(api_symbols))
-
+    # If any refresh source fails, use the last-known-good cache (even if stale).
+    if cached:
+        return cached["symbols"]
+    backup = _read_universe_cache(_UNIVERSE_BACKUP)
+    if backup:
+        return backup["symbols"]
     raise RuntimeError(
-        "Unable to retrieve the US ticker universe from any source. Details: "
+        "Unable to refresh the NASDAQ/NYSE/NYSE American ticker database and no usable "
+        "local backup exists. OTC securities are excluded; ETFs are included. Details: "
         + "; ".join(errors)
     )
 
@@ -1374,6 +1356,22 @@ with st.sidebar:
     st.title("📈 US Market Screener")
     st.markdown("---")
 
+    universe_status = get_universe_cache_status()
+    if universe_status["updated_at"]:
+        updated_text = datetime.fromtimestamp(universe_status["updated_at"]).strftime("%Y-%m-%d %H:%M")
+        st.caption(f"Ticker database: {universe_status['count']:,} symbols · Updated {updated_text}")
+    else:
+        st.caption("Ticker database: not cached yet")
+    if st.button("↻ Refresh ticker database", use_container_width=True):
+        with st.spinner("Refreshing NASDAQ, NYSE and AMEX lists…"):
+            try:
+                refreshed = fetch_us_universe(force_refresh=True)
+                st.success(f"Ticker database ready: {len(refreshed):,} symbols. ETFs included; OTC excluded.")
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
+    st.markdown("---")
+
     screen_choice = st.radio(
         "Run Screen",
         ["RSI Screen", "Green Line", "S&P 500 Movers"],
@@ -1464,7 +1462,7 @@ with tab_rsi:
     if scan_btn and screen_choice == "RSI Screen":
         avg_vol  = int(rsi_avg_vol_k  * 1_000)
         curr_vol = int(rsi_curr_vol_k * 1_000)
-        prog = st.progress(0, text="Fetching ticker universe (network attempts are time-limited)…")
+        prog = st.progress(0, text="Loading daily ticker database (NASDAQ · NYSE · AMEX)…")
 
         def _rsi_cb(pct, msg):
             prog.progress(pct / 100, text=msg)
@@ -1555,7 +1553,7 @@ with tab_rsi:
 with tab_gl:
     if scan_btn and screen_choice == "Green Line":
         avg_vol = int(gl_avg_vol_k * 1_000)
-        prog = st.progress(0, text="Fetching ticker universe (network attempts are time-limited)…")
+        prog = st.progress(0, text="Loading daily ticker database (NASDAQ · NYSE · AMEX)…")
 
         def _gl_cb(pct, msg):
             prog.progress(pct / 100, text=msg)
